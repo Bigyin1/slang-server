@@ -536,7 +536,12 @@ std::optional<lsp::Location> SlangServer::getHierLocation(const std::string& hie
     }
     auto packageName = std::string_view(hierPath).substr(0, separator);
     auto memberName = std::string_view(hierPath).substr(separator + 2);
-    for (const auto& [_, doc] : m_driver->docs) {
+    // Analyzing a document can load its dependencies, which adds to docs
+    std::vector<std::shared_ptr<SlangDoc>> currentDocs;
+    currentDocs.reserve(m_driver->docs.size());
+    for (const auto& entry : m_driver->docs)
+        currentDocs.push_back(entry.second);
+    for (const auto& doc : currentDocs) {
         auto analysis = doc->getAnalysis();
         auto* pkg = analysis->getCompilation()->getPackage(packageName);
         auto* member = pkg ? pkg->lookupName(memberName) : nullptr;
@@ -655,6 +660,12 @@ std::monostate SlangServer::openWaveform(const std::string& path) {
     else {
         m_client.showInfo(fmt::format("Opening waveform from {} (creating WCP)", path));
         m_wcpClient.emplace(this, wcpCommand);
+        if (!m_wcpClient->running()) {
+            m_client.showError(
+                fmt::format("Could not connect to the waveform viewer started with '{}'",
+                            m_config.wcpCommand.value().value_or("surfer --wcp-initiate {}")));
+            return std::monostate{};
+        }
     }
     m_wcpClient->loadWaveform(path);
 
@@ -1399,6 +1410,21 @@ void SlangServer::reloadWatchedConfig() {
 void SlangServer::onWorkspaceDidChangeWatchedFiles(const lsp::DidChangeWatchedFilesParams& params) {
     if (m_configReloadPending) {
         reloadWatchedConfig();
+        // A successful reload re-indexes the workspace, which covers these changes
+        if (!m_configReloadPending)
+            return;
+        // The reload is still failing, so keep the index and driver following source changes
+        lsp::DidChangeWatchedFilesParams sources;
+        std::ranges::copy_if(params.changes, std::back_inserter(sources.changes),
+                             [](const lsp::FileEvent& change) {
+                                 auto extension = fs::path(change.uri.getPath()).extension();
+                                 return extension == ".sv" || extension == ".svh" ||
+                                        extension == ".v" || extension == ".vh";
+                             });
+        if (!sources.changes.empty()) {
+            m_indexer.onWorkspaceDidChangeWatchedFiles(sources);
+            m_driver->onWorkspaceDidChangeWatchedFiles(sources);
+        }
         return;
     }
     m_fileWatchers.dispatch(params);
@@ -1450,7 +1476,11 @@ rfl::Variant<std::vector<lsp::CompletionItem>, lsp::CompletionList, std::monosta
     }
     auto loc = maybeLoc.value();
 
-    auto ctx = CompletionContext::fromLocation(*doc, loc, *params.context);
+    // Clients without contextSupport omit the context; treat those as manually invoked
+    auto ctx =
+        CompletionContext::fromLocation(*doc, loc,
+                                        params.context.value_or(lsp::CompletionContext{
+                                            .triggerKind = lsp::CompletionTriggerKind::Invoked}));
 
     INFO("Completion: kind={} trigger='{}' query={}", toString(ctx.lspContext.triggerKind),
          ctx.lspContext.triggerCharacter.value_or(""), toString(ctx.query->kind()));

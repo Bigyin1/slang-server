@@ -63,6 +63,9 @@ analysis on CentOS 7 with glibc 2.17. Download
 `slang-server-linux-x64-glibc-2.17` from the workflow's artifacts and extract the
 included tarball to get the binary.
 
+Starting with v0.3.5, server releases also include
+`slang-server-linux-x64-glibc-2.17.tar.gz` alongside the canonical Linux x64 archive.
+
 To build locally on Linux x64 with modern Clang, LLD, CMake, Ninja, and
 `curl`, `unzip` and `zstd` installed:
 

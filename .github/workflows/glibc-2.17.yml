@@ -2,6 +2,12 @@ name: Linux x64 (glibc 2.17)
 
 on:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      ref:
+        description: 'Commit or tag to build'
+        type: string
+        required: true
   push:
     branches: [main]
     paths-ignore:
@@ -18,7 +24,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: glibc-2.17-${{ github.workflow }}-${{ inputs.ref || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -32,6 +38,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ inputs.ref || github.ref }}
           submodules: true
           fetch-depth: 0
           persist-credentials: false
@@ -92,6 +99,7 @@ jobs:
       - name: Package binary
         run: |
           strip -o "$BUILD_DIR/slang-server" "$BUILD_DIR/bin/slang-server"
+          bash scripts/check-glibc-2.17.sh "$BUILD_DIR/slang-server"
           tar -czf slang-server-linux-x64-glibc-2.17.tar.gz -C "$BUILD_DIR" slang-server
 
       - name: Upload CI artifact

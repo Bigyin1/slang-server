@@ -1,0 +1,103 @@
+name: Linux x64 (glibc 2.17)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'clients/**'
+      - '**/*.md'
+  pull_request:
+    paths-ignore:
+      - 'docs/**'
+      - 'clients/**'
+      - '**/*.md'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      CC: clang-23
+      CXX: clang++-23
+      BUILD_DIR: build/linux-glibc-2.17
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Clang and LLD
+        run: |
+          key="$RUNNER_TEMP/llvm-key.asc"
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$key"
+          fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" && !seen++ {print $10}')
+          test "$fingerprint" = 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+          sudo install -m 644 "$key" /usr/share/keyrings/llvm-archive-keyring.asc
+          echo 'deb [signed-by=/usr/share/keyrings/llvm-archive-keyring.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-23 main' |
+            sudo tee /etc/apt/sources.list.d/llvm-23.list
+          sudo apt-get update
+          sudo apt-get install -y clang-23 lld-23 ninja-build unzip zstd
+          # Clang looks for ld.lld on PATH.
+          echo /usr/lib/llvm-23/bin >> "$GITHUB_PATH"
+
+      - name: Cache glibc 2.17 toolchain
+        id: toolchain
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.temp }}/glibc-2.17-toolchain
+          key: glibc-2.17-x64-${{ hashFiles('scripts/install-glibc-2.17-toolchain.sh') }}
+
+      - name: Install glibc 2.17 sysroot and C++ runtime
+        if: steps.toolchain.outputs.cache-hit != 'true'
+        run: bash scripts/install-glibc-2.17-toolchain.sh "$RUNNER_TEMP/glibc-2.17-toolchain"
+
+      - name: Select toolchain
+        run: echo "SLANG_GLIBC217_TOOLCHAIN=$RUNNER_TEMP/glibc-2.17-toolchain" >> "$GITHUB_ENV"
+
+      - name: Configure and build
+        run: |
+          cmake -B "$BUILD_DIR" -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE=cmake/LinuxGlibc217.cmake \
+            -DCMAKE_BUILD_TYPE=Release -DSLANG_CI_BUILD=ON \
+            -DSLANG_SERVER_STATIC_LINK_STDLIB=ON
+          cmake --build "$BUILD_DIR" --parallel 2
+
+      - name: Check ELF dependencies and run CTest
+        run: |
+          bash scripts/check-glibc-2.17.sh "$BUILD_DIR/bin/slang-server"
+          ctest --test-dir "$BUILD_DIR" --output-on-failure --no-tests=error --parallel 2
+
+      - name: Smoke test on glibc 2.17
+        run: |
+          docker run --rm --network none --platform linux/amd64 \
+            --mount "type=bind,source=$PWD/$BUILD_DIR,target=/build,readonly" \
+            --workdir /build/tests/cpp \
+            centos:7@sha256:be65f488b7764ad3638f236b7b515b3678369a5124c47b8d32916d6487418ea4 \
+            bash -ec '
+              test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.17"
+              /build/bin/slang-server --version
+              /build/bin/server_unittests SingleUnit_EditSeesMacrosActiveAtFileStart
+            '
+
+      - name: Package binary
+        run: |
+          strip -o "$BUILD_DIR/slang-server" "$BUILD_DIR/bin/slang-server"
+          tar -czf slang-server-linux-x64-glibc-2.17.tar.gz -C "$BUILD_DIR" slang-server
+
+      - name: Upload CI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: slang-server-linux-x64-glibc-2.17
+          path: slang-server-linux-x64-glibc-2.17.tar.gz
+          if-no-files-found: error
+          retention-days: 7

@@ -295,8 +295,13 @@ void ServerDriver::onDocDidSave(SlangDoc& doc) {
 
 void ServerDriver::publishCompilationDiagnostics(const URI* priorityUri) {
     diagEngine.setMappingsFromPragmas();
+    // Issuing diagnostics can load include contexts and dependencies, which adds to docs
+    std::vector<std::shared_ptr<SlangDoc>> currentDocs;
+    currentDocs.reserve(docs.size());
+    for (const auto& entry : docs)
+        currentDocs.push_back(entry.second);
     std::unordered_set<const CompilationUnitState*> seenUnits;
-    for (const auto& [uri, doc] : docs) {
+    for (const auto& doc : currentDocs) {
         if (doc->getAnalysisLimitMessage())
             continue;
         if (auto* unit = doc->getCompilationUnit()) {
@@ -310,9 +315,9 @@ void ServerDriver::publishCompilationDiagnostics(const URI* priorityUri) {
         }
     }
     comp->issueDiagnosticsTo(diagEngine);
-    for (const auto& [uri, doc] : docs) {
+    for (const auto& doc : currentDocs) {
         if (doc->getAnalysisLimitMessage())
-            diagClient->clear(uri);
+            diagClient->clear(doc->getURI());
     }
     if (priorityUri)
         diagClient->pushDiags(*priorityUri);
@@ -604,8 +609,10 @@ std::vector<ServerDriver::IncludeContext> ServerDriver::getIncludeContexts(
     if (!m_indexer.hasPotentialIncluders(canonical))
         return {};
     std::error_code ec;
-    if ((!sm.isCached(canonical) && !std::filesystem::is_regular_file(canonical, ec)) ||
-        getDocument(URI::fromFile(canonical))->isMacroOnly())
+    if (!sm.isCached(canonical) && !std::filesystem::is_regular_file(canonical, ec))
+        return {};
+    auto includedDoc = getDocument(URI::fromFile(canonical));
+    if (!includedDoc || includedDoc->isMacroOnly())
         return {};
     std::vector<std::filesystem::path> pending{canonical};
     std::unordered_set<std::filesystem::path> visited;
@@ -1551,7 +1558,7 @@ void ServerDriver::addMemberReferences(std::vector<lsp::Location>& references,
         URI fileUri = URI::fromFile(filePath.string());
 
         // Skip the file where targetSymbol is defined to avoid duplicates
-        if (fileUri == targetDoc->getURI()) {
+        if (targetDoc && fileUri == targetDoc->getURI()) {
             continue;
         }
 

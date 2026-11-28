@@ -175,6 +175,7 @@ jobs:
 
   build:
     needs: release-source
+    if: always() && needs.release-source.result == 'success'
     permissions:
       contents: read
     uses: ./.github/workflows/build.yml
@@ -184,7 +185,7 @@ jobs:
 
   build-glibc-217:
     needs: release-source
-    if: needs.release-source.outputs.legacy == 'true'
+    if: always() && needs.release-source.result == 'success' && needs.release-source.outputs.legacy == 'true'
     permissions:
       contents: read
     uses: ./.github/workflows/glibc-2.17.yml

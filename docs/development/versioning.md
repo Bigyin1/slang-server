@@ -53,3 +53,29 @@ Releases also include `slang-server-old-linux-x64-gcc.tar.gz` and
 `slang-server-linux-arm64-clang.tar.gz` compatibility aliases for clients that
 predate the canonical Linux names. Keep these aliases until those client
 versions no longer need to install current server releases.
+
+## Linux x64 with glibc 2.17
+
+The [Linux x64 (glibc 2.17) workflow](https://github.com/Bigyin1/slang-server/actions/workflows/glibc-2.17.yml)
+builds on Ubuntu with Clang and a checksum-pinned conda-forge sysroot. The job
+checks ELF dependencies, runs the C++ suite on Ubuntu, and verifies startup and
+analysis on CentOS 7 with glibc 2.17. Download
+`slang-server-linux-x64-glibc-2.17` from the workflow's artifacts and extract the
+included tarball to get the binary.
+
+Starting with v0.3.5, server releases also include
+`slang-server-linux-x64-glibc-2.17.tar.gz` alongside the canonical Linux x64 archive.
+
+To build locally on Linux x64 with modern Clang, LLD, CMake, Ninja, and
+`curl`, `unzip` and `zstd` installed:
+
+```sh
+export SLANG_GLIBC217_TOOLCHAIN="$PWD/build/glibc-2.17-toolchain"
+bash scripts/install-glibc-2.17-toolchain.sh "$SLANG_GLIBC217_TOOLCHAIN"
+CC=clang CXX=clang++ cmake -B build/linux-glibc-2.17 -G Ninja \
+  -DCMAKE_TOOLCHAIN_FILE=cmake/LinuxGlibc217.cmake \
+  -DCMAKE_BUILD_TYPE=Release -DSLANG_SERVER_STATIC_LINK_STDLIB=ON
+cmake --build build/linux-glibc-2.17 --parallel 2
+bash scripts/check-glibc-2.17.sh build/linux-glibc-2.17/bin/slang-server
+ctest --test-dir build/linux-glibc-2.17 --output-on-failure
+```

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       kind:
-        description: 'Update kind (major, minor, patch). Ignored when existing_tag is set.'
+        description: 'Update kind (major, minor, patch). With existing_tag, only controls client publication.'
         required: false
         type: choice
         options:
@@ -13,7 +13,7 @@ on:
           - major
         default: 'patch'
       existing_tag:
-        description: 'Amend an existing release tag (e.g. v0.2.6) by re-running build + asset upload. Skips version bump and release creation.'
+        description: 'Build an existing tag (e.g. v0.3.5) and publish or update its release. Skips the version bump.'
         required: false
         type: string
         default: ''
@@ -36,12 +36,15 @@ jobs:
   validate-artifacts:
     if: inputs.artifact_run_id != ''
     runs-on: ubuntu-latest
+    outputs:
+      legacy: ${{ steps.verify.outputs.legacy }}
     steps:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.existing_tag }}
           fetch-depth: 0
       - name: Verify artifact source
+        id: verify
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.existing_tag }}
@@ -56,11 +59,16 @@ jobs:
             .event == "workflow_dispatch" and .path == ".github/workflows/release.yml"
           ' run.json
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN_ID/artifacts?per_page=100" > artifacts.json
-          jq -e '
+          legacy=false
+          if [[ -f cmake/LinuxGlibc217.cmake ]]; then legacy=true; fi
+          jq -e --argjson legacy "$legacy" '
             [.artifacts[] | select(.expired == false) | .name] as $names |
-            ["slang-server-linux-x64", "slang-server-linux-arm64",
-             "slang-server-windows-x64", "slang-server-windows-arm64"] - $names | length == 0
+            (["slang-server-linux-x64", "slang-server-linux-arm64",
+              "slang-server-windows-x64", "slang-server-windows-arm64"] +
+             (if $legacy then ["slang-server-linux-x64-glibc-2.17"] else [] end)) -
+            $names | length == 0
           ' artifacts.json
+          echo "legacy=$legacy" >> "$GITHUB_OUTPUT"
 
   create-release:
     if: inputs.existing_tag == '' && inputs.artifact_run_id == ''
@@ -138,33 +146,58 @@ jobs:
           echo "Created and pushed tag: $TAG_NAME"
           echo "tag_name=$TAG_NAME" >> $GITHUB_OUTPUT
 
-      - name: Create GitHub release
-        if: inputs.dry_run == false
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          TAG_NAME="${{ steps.create_tag.outputs.tag_name }}"
-          gh release create "$TAG_NAME" \
-            --title "$TAG_NAME" \
-            --generate-notes \
-            --draft=false \
-            --prerelease=false
-          echo "Created GitHub release: $TAG_NAME"
-
-  build:
+  release-source:
     needs: create-release
     if: always() && inputs.artifact_run_id == '' && (needs.create-release.result == 'success' || needs.create-release.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      legacy: ${{ steps.source.outputs.legacy }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.existing_tag || needs.create-release.outputs.tag_name || github.sha }}
+          persist-credentials: false
+      - name: Resolve release source
+        id: source
+        env:
+          RELEASE_TAG: ${{ inputs.existing_tag || needs.create-release.outputs.tag_name }}
+        run: |
+          if [[ -n "$RELEASE_TAG" ]]; then
+            test "$RELEASE_TAG" = "v$(cat VERSION)"
+          fi
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          if [[ -f cmake/LinuxGlibc217.cmake ]]; then
+            echo "legacy=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: release-source
+    permissions:
+      contents: read
     uses: ./.github/workflows/build.yml
     with:
       upload_artifacts: true
-      # If amending, build from the existing tag so binaries match the release.
-      # Dry runs build the ref selected when dispatching the workflow. Otherwise,
-      # build from main, which now has the bumped VERSION committed.
-      ref: ${{ inputs.existing_tag || (inputs.dry_run && github.ref) || 'main' }}
+      ref: ${{ needs.release-source.outputs.sha }}
+
+  build-glibc-217:
+    needs: release-source
+    if: needs.release-source.outputs.legacy == 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/glibc-2.17.yml
+    with:
+      ref: ${{ needs.release-source.outputs.sha }}
 
   add-release-assets:
-    needs: [create-release, build, validate-artifacts]
-    if: always() && (needs.build.result == 'success' || needs.validate-artifacts.result == 'success')
+    needs: [create-release, release-source, build, build-glibc-217, validate-artifacts]
+    if: |
+      always() && (needs.validate-artifacts.result == 'success' ||
+        (needs.build.result == 'success' &&
+          (needs.build-glibc-217.result == 'success' ||
+            (needs.release-source.outputs.legacy != 'true' && needs.build-glibc-217.result == 'skipped'))))
     runs-on: ubuntu-latest
 
     steps:
@@ -182,27 +215,32 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Prepare release assets
-        id: prepare
+        env:
+          REQUIRE_GLIBC_217: ${{ needs.release-source.outputs.legacy || needs.validate-artifacts.outputs.legacy }}
         run: |
           mkdir -p release-assets
-          if [ -d artifacts ]; then
-            find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) -exec cp {} release-assets/ \; 2>/dev/null || true
+          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) \
+            -exec cp -t release-assets/ {} +
+          for archive in slang-server-linux-{x64,arm64}.tar.gz slang-server-windows-{x64,arm64}.zip; do
+            test -s "release-assets/$archive"
+          done
+          if [[ "$REQUIRE_GLIBC_217" == 'true' ]]; then
+            test -s release-assets/slang-server-linux-x64-glibc-2.17.tar.gz
           fi
-          if [ -z "$(ls -A release-assets 2>/dev/null)" ]; then
-            echo "Warning: No release artifacts found"
-            echo "has_artifacts=false" >> $GITHUB_OUTPUT
-          else
-            echo "has_artifacts=true" >> $GITHUB_OUTPUT
-            ls -lh release-assets/
-          fi
+          ls -lh release-assets/
 
-      - name: Upload assets to release
-        if: steps.prepare.outputs.has_artifacts == 'true' && inputs.dry_run == false
+      - name: Publish release with assets
+        if: inputs.dry_run == false
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ inputs.existing_tag || needs.create-release.outputs.tag_name }}
         run: |
-          TAG_NAME="${{ inputs.existing_tag || needs.create-release.outputs.tag_name }}"
-          gh release upload "$TAG_NAME" release-assets/* --clobber
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              --verify-tag --title "$TAG_NAME" --generate-notes
+          fi
 
   publish-vscode:
     needs: [create-release, add-release-assets]

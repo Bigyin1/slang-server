@@ -84,16 +84,14 @@ const ast::InstanceSymbol& ShallowCompilation::getDefinitionInstance(
 
 const Diagnostics& ShallowCompilation::getSemanticDiagnostics() {
     if (!m_editedDefinitionsElaborated) {
-        auto topInstances = m_compilation->getRoot().topInstances;
+        // The full traversal can hit the shallow depth limit before reaching later members
+        // of an edited definition, even when its representative is a top instance.
         for (auto* symbol : m_compilation->getDefinitions()) {
             auto* definition = symbol->as_if<ast::DefinitionSymbol>();
             if (!definition || definition->syntaxTree != m_tree.get())
                 continue;
 
-            // Top instances are already elaborated with the root.
-            auto& instance = getDefinitionInstance(*definition);
-            if (std::ranges::find(topInstances, &instance) == topInstances.end())
-                m_compilation->forceElaborate(instance.body);
+            m_compilation->forceElaborate(getDefinitionInstance(*definition).body);
         }
         m_editedDefinitionsElaborated = true;
     }

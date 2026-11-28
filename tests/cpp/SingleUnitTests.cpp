@@ -114,6 +114,25 @@ TEST_CASE("SingleUnit_EditSeesMacrosActiveAtFileStart") {
     CHECK(errorCount(*server, repo) == 1);
 }
 
+TEST_CASE("SingleUnit_ShallowDiagnosticsContinueAfterDeepInstances") {
+    SingleUnitRepo repo("deep_instances");
+    repo.write("top.sv", "module top; child u_child(); endmodule\n");
+    repo.write("child.sv", "module child; level1 u1(); endmodule\n"
+                           "module level1; level2 u2(); endmodule\n"
+                           "module level2; level3 u3(); endmodule\n"
+                           "module level3; endmodule\n");
+    auto server = startServer(repo);
+    auto child = server->openFile("child.sv");
+    CHECK(errorMessages(*server, repo.uri("child.sv")).empty());
+
+    child.before("endmodule").write("initial $display(missing_value); ");
+    child.publishChanges();
+    const auto errors = errorMessages(*server, repo.uri("child.sv"));
+    CHECK(std::ranges::any_of(errors, [](const auto& error) {
+        return error.find("missing_value") != std::string::npos;
+    }));
+}
+
 TEST_CASE("Single-unit parse diagnostics respect the document size limit", "[analysis-limit]") {
     SingleUnitRepo repo("analysis_limit");
     repo.write(".slang/server.json", R"({"flags": "--single-unit --top top", "maxFileSize": 512})");
